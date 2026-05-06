@@ -17,9 +17,10 @@ export async function compareScreenshots(originalPath, clonePath, diffPath) {
   let workingOriginal = originalPng;
   let workingClone = clonePng;
 
-  if (originalPng.width !== clonePng.width || originalPng.height !== clonePng.height) {
+  const targetHeight = Math.min(900, originalPng.height, clonePng.height);
+  if (originalPng.width !== clonePng.width || originalPng.height !== clonePng.height || targetHeight < originalPng.height || targetHeight < clonePng.height) {
     const cropWidth = Math.min(originalPng.width, clonePng.width);
-    const cropHeight = Math.min(originalPng.height, clonePng.height);
+    const cropHeight = targetHeight;
     workingOriginal = cropPng(originalPng, cropWidth, cropHeight);
     workingClone = cropPng(clonePng, cropWidth, cropHeight);
     note = `Cropped to ${cropWidth}x${cropHeight} from original ${originalPng.width}x${originalPng.height}, clone ${clonePng.width}x${clonePng.height}`;
@@ -40,6 +41,7 @@ export async function compareScreenshots(originalPath, clonePath, diffPath) {
   const diffRatio = totalPixels > 0 ? diffPixels / totalPixels : 1;
 
   const similarity = computeSsimSimilarity(workingOriginal, workingClone);
+  const hotspots = findDiffHotspots(diffPng, width, height);
 
   await fs.writeFile(diffPath, PNG.sync.write(diffPng));
 
@@ -49,6 +51,7 @@ export async function compareScreenshots(originalPath, clonePath, diffPath) {
     total_pixels: totalPixels,
     diff_ratio: diffRatio,
     ssim: similarity,
+    hotspots,
     note,
   };
 }
@@ -103,4 +106,24 @@ function computeSsimSimilarity(a, b) {
 
   const ssim = numerator / denominator;
   return Number(Math.max(0, Math.min(1, ssim)).toFixed(6));
+}
+
+function findDiffHotspots(diffPng, width, height) {
+  const grid = [];
+  const tile = 80;
+  for (let y = 0; y < height; y += tile) {
+    for (let x = 0; x < width; x += tile) {
+      const w = Math.min(tile, width - x);
+      const h = Math.min(tile, height - y);
+      let diffCount = 0;
+      for (let yy = y; yy < y + h; yy += 1) {
+        for (let xx = x; xx < x + w; xx += 1) {
+          const i = (yy * width + xx) * 4;
+          if (diffPng.data[i] || diffPng.data[i + 1] || diffPng.data[i + 2]) diffCount += 1;
+        }
+      }
+      if (diffCount > 0) grid.push({ x, y, w, h, diffCount });
+    }
+  }
+  return grid.sort((a, b) => b.diffCount - a.diffCount).slice(0, 3);
 }

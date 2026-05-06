@@ -5,6 +5,7 @@ import { logEvent } from './utils/logger.js';
 
 const CLONE_URL_REGEX = /https?:\/\/[^\s]+/i;
 const BARE_DOMAIN_REGEX = /\b(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\b/i;
+const PRIVATE_IPV4_REGEX = /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/;
 
 export class WebsiteClonerAgent {
   constructor(model = process.env.OLLAMA_MODEL || 'qwen2.5:7b') {
@@ -13,16 +14,17 @@ export class WebsiteClonerAgent {
     this.lastCloneUrl = null;
   }
 
-  async chat(input) {
+  async chat(input, options = {}) {
     const text = String(input || '').trim();
     if (!text) return { type: 'chat', message: 'What would you like to do?' };
-    const orchestrated = await this.routeIntentWithLLM(text);
+    const contextMessages = Array.isArray(options.contextMessages) ? options.contextMessages : [];
+    const orchestrated = await this.routeIntentWithLLM(text, contextMessages);
     if (orchestrated) return orchestrated;
 
     return { type: 'chat', message: 'Try: clone scaler.com, help, or compare screenshots.' };
   }
 
-  async routeIntentWithLLM(text) {
+  async routeIntentWithLLM(text, contextMessages = []) {
     const schema = {
       type: 'object',
       properties: {
@@ -52,6 +54,7 @@ export class WebsiteClonerAgent {
           '- If user asks to create/make a folder, intent=create_folder and provide folder_name only.\n' +
           '- Keep response short and friendly.',
       },
+      ...contextMessages,
       { role: 'user', content: text },
     ];
 
@@ -70,6 +73,7 @@ export class WebsiteClonerAgent {
               'If user asks a general question, answer it directly.\n' +
               'Do not output JSON.',
           },
+          ...contextMessages,
           { role: 'user', content: text },
         ],
         this.model,
@@ -91,10 +95,21 @@ export class WebsiteClonerAgent {
     if (intent === 'clone') {
       const raw = llmUrl || text;
       const urlMatch = raw.match(CLONE_URL_REGEX);
-      if (urlMatch) return { type: 'clone', url: urlMatch[0] };
+      if (urlMatch) {
+        try {
+          const host = new URL(urlMatch[0]).hostname;
+          if (PRIVATE_IPV4_REGEX.test(host)) {
+            return { type: 'chat', message: 'Private IP addresses cannot be cloned.' };
+          }
+        } catch {}
+        return { type: 'clone', url: urlMatch[0] };
+      }
       const domainMatch = raw.match(BARE_DOMAIN_REGEX);
       if (domainMatch) {
         const domain = domainMatch[0];
+        if (PRIVATE_IPV4_REGEX.test(domain)) {
+          return { type: 'chat', message: 'Private IP addresses cannot be cloned.' };
+        }
         return { type: 'clone', url: domain.startsWith('http') ? domain : `https://${domain}` };
       }
     }
@@ -150,12 +165,14 @@ export class WebsiteClonerAgent {
     };
   }
 
-  async cloneWebsite(url, outDir = 'output') {
+  async cloneWebsite(url, outDir = 'output', options = {}) {
     this.lastCloneUrl = url;
     this.sessionCounter += 1;
     const session = {
       sessionId: `session_${this.sessionCounter}`,
       url,
+      model: this.model,
+      dryRun: Boolean(options.dryRun),
     };
 
     await logEvent('INFO', 'clone_start', { url, outDir, model: this.model });

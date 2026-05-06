@@ -17,6 +17,7 @@ import { agentLogger } from '../agentLogger.js';
 import { startStaticServer } from '../localServer.js';
 import { narrateStep } from '../llmNarrator.js';
 import { chatStructured } from '../ollama.js';
+import { checkRobotsAllowed } from '../fetcher.js';
 
 const OUTPUT_DIR = path.resolve(process.cwd(), 'output');
 const OUTPUT_INDEX = path.join(OUTPUT_DIR, 'index.html');
@@ -35,6 +36,9 @@ const DECISION_SCHEMA = {
   },
   required: ['next_action', 'reasoning'],
 };
+const CSS_VAR_CACHE = path.join(OUTPUT_DIR, 'logs', 'css_vars_cache.json');
+const MANIFEST_PATH = path.join(OUTPUT_DIR, 'manifest.json');
+let lastDecisionAt = 0;
 
 export async function runClonePipeline(url, session) {
   const context = { url, sessionId: session.sessionId, sharedMemory: {}, history: [] };
@@ -50,6 +54,14 @@ export async function runClonePipeline(url, session) {
   let currentAction = 'analyze';
   let iteration = 0;
   try {
+    agentLogger.resetSessionUsage();
+    const runStartedAt = Date.now();
+    const robots = await checkRobotsAllowed(url);
+    if (!robots.allowed) {
+      agentLogger.error(`Blocked by robots.txt: ${robots.reason}`);
+      return { error: 'robots_disallowed', robots };
+    }
+
     agentLogger.plan(await narrateStep({
       kind: 'PLAN',
       context: `Cloning ${url} — starting agentic pipeline`,
@@ -64,9 +76,19 @@ export async function runClonePipeline(url, session) {
       const runner = phaseMap[currentAction];
       if (!runner) break;
 
+      agentLogger.phaseStart(`Phase: ${currentAction}`, '🔹');
       const result = await runner(context);
+      agentLogger.phaseEnd(`${currentAction} complete`, { ok: result?.success !== false });
       context.history.push({ action: currentAction, success: result?.success !== false, summary: result?.summary || '' });
       context.sharedMemory[`${currentAction}_result`] = result;
+      if (currentAction === 'repair') {
+        context.sharedMemory.repair_count = (context.sharedMemory.repair_count || 0) + 1;
+      }
+
+      if (session?.dryRun && currentAction === 'extract') {
+        currentAction = 'done';
+        continue;
+      }
 
       if (currentAction === 'validate') {
         const ssim = Number(result?.visual?.ssim || 0).toFixed(3);
@@ -80,7 +102,7 @@ export async function runClonePipeline(url, session) {
 
       const stateSnapshot = buildStateSnapshot(context);
       const decision = await decideNextAction(stateSnapshot, session?.model || DECISION_MODEL);
-      agentLogger.decision(`Next: ${decision.next_action} - ${decision.reasoning}`);
+      agentLogger.decisionCard(decision.next_action, decision.reasoning);
       if (decision.next_action === 'repair' && decision.repair_instructions) {
         context.sharedMemory.repair_instructions = decision.repair_instructions;
       }
@@ -92,6 +114,15 @@ export async function runClonePipeline(url, session) {
       context: `Clone complete at ${OUTPUT_INDEX}`,
       fallback: `Clone saved to ${OUTPUT_INDEX}`,
     }));
+    const validation = context.sharedMemory.validation || {};
+    agentLogger.summaryCard({
+      url,
+      ssim: Number(validation.visual?.ssim || 0),
+      structureScore: Number(validation.structure?.score || 0),
+      outputPath: OUTPUT_INDEX,
+      repairCycles: Number(context.sharedMemory.repair_count || 0),
+      duration: ((Date.now() - runStartedAt) / 1000).toFixed(1),
+    });
 
     return context.sharedMemory;
   } finally {
@@ -104,6 +135,9 @@ export async function runClonePipeline(url, session) {
 }
 
 async function decideNextAction(stateSnapshot, model = DECISION_MODEL) {
+  if (Date.now() - lastDecisionAt < 500) {
+    return inferNextActionFromHistory(stateSnapshot);
+  }
   const messages = [{
     role: 'system',
     content:
@@ -122,8 +156,12 @@ async function decideNextAction(stateSnapshot, model = DECISION_MODEL) {
     content: `Current pipeline state:\n${stateSnapshot}`,
   }];
 
+  agentLogger.recordLlmCall();
   const res = await chatStructured(messages, DECISION_SCHEMA, model, { temperature: 0.1, timeoutMs: 15000 });
-  if (res?.success && res.data?.next_action) return res.data;
+  if (res?.success && res.data?.next_action) {
+    lastDecisionAt = Date.now();
+    return res.data;
+  }
   return inferNextActionFromHistory(stateSnapshot);
 }
 
@@ -156,6 +194,8 @@ function inferNextActionFromHistory(stateSnapshot) {
   }
   return { next_action: 'done', reasoning: 'fallback: phases complete' };
 }
+
+export { inferNextActionFromHistory };
 
 async function phase1Analyze(url, context) {
   agentLogger.think(await narrateStep({
@@ -250,7 +290,7 @@ async function phase2Extract(url, context) {
     const vars = parseCssVariables(sheet.css || '');
     for (const [k, v] of vars.entries()) varMap.set(k, v);
   }
-  const resolvedVars = resolveCssVariables(varMap);
+  const resolvedVars = await resolveCssVariablesCached(stylesheets, varMap);
   context.sharedMemory.computedStyles = result.result?.styles || null;
   context.sharedMemory.resolvedVariables = Object.fromEntries(resolvedVars.entries());
   context.sharedMemory.stylesheets = stylesheets;
@@ -304,6 +344,7 @@ async function phase4Generate(url, context) {
   await fs.ensureDir(OUTPUT_DIR);
   await fs.ensureDir(COMPARE_DIR);
   await fs.ensureDir(path.join(OUTPUT_DIR, 'assets'));
+  await fs.writeFile(path.join(OUTPUT_DIR, '.gitignore'), '*\n!.gitignore\n', 'utf8').catch(() => {});
 
   const { html: rewrittenHtml, urlMap } = await cloneHtmlAndAssets({
     html: rawHtml,
@@ -319,6 +360,7 @@ async function phase4Generate(url, context) {
 
   // Write generated HTML
   await fs.writeFile(OUTPUT_INDEX, rewrittenHtml, 'utf8');
+  await writeManifest(context, urlMap);
 
   // Validate generated HTML
   const htmlValidation = validateGeneratedHtml(rewrittenHtml);
@@ -342,14 +384,28 @@ async function cloneHtmlAndAssets({ html, baseUrl, outputDir, collectedAssets })
     scriptingEnabled: true,
   });
 
-  // Preserve inline script payloads exactly (critical for Next.js/React hydration blobs).
-  const inlineScripts = [];
-  $('script:not([src])').each((_, el) => {
-    inlineScripts.push($(el).html() || '');
-  });
-
   // Remove <base> tags since we are rewriting all asset URLs.
   $('base').remove();
+  $('meta[http-equiv]').each((_, el) => {
+    const value = String($(el).attr('http-equiv') || '').toLowerCase();
+    if (value === 'content-security-policy') $(el).remove();
+  });
+  $('script').each((_, el) => {
+    const content = $(el).html() || '';
+    const src = String($(el).attr('src') || '').toLowerCase();
+    if (
+      content.includes('self.__next_f') ||
+      content.includes('self.__next_s') ||
+      content.includes('$RC') ||
+      content.includes('$RB') ||
+      content.includes('$RV') ||
+      src.includes('turbopack') ||
+      src.includes('_buildmanifest') ||
+      src.includes('_ssgmanifest')
+    ) {
+      $(el).remove();
+    }
+  });
 
   // Capture all assets referenced by DOM.
   const assetsToDownload = [];
@@ -485,7 +541,7 @@ async function cloneHtmlAndAssets({ html, baseUrl, outputDir, collectedAssets })
     .filter((r) => r.success && typeof r.local_path === 'string' && r.local_path.endsWith('.css'))
     .map((r) => ({ url: r.url, absPath: path.isAbsolute(r.local_path) ? r.local_path : path.join(outputDir, r.local_path), relPath: urlMap.get(r.url) || r.local_path }));
 
-  for (const cssFile of cssFiles) {
+  await runInBatches(cssFiles, 10, async (cssFile) => {
     const cssAbsPath = cssFile.absPath;
     const cssRelPath = toPosixPath(cssFile.relPath);
     const cssDir = path.posix.dirname(cssRelPath);
@@ -493,11 +549,11 @@ async function cloneHtmlAndAssets({ html, baseUrl, outputDir, collectedAssets })
     try {
       cssText = await fs.readFile(cssAbsPath, 'utf8');
     } catch {
-      continue;
+      return;
     }
 
     const entries = extractCssUrls(cssText, cssFile.url);
-    if (!entries.length) continue;
+    if (!entries.length) return;
     const replacements = new Map();
 
     for (const e of entries) {
@@ -513,16 +569,7 @@ async function cloneHtmlAndAssets({ html, baseUrl, outputDir, collectedAssets })
     if (rewrittenCss !== cssText) {
       await fs.writeFile(cssAbsPath, rewrittenCss, 'utf8').catch(() => {});
     }
-  }
-
-  // Restore inline script payloads to avoid accidental serializer mutations.
-  if (inlineScripts.length) {
-    let idx = 0;
-    $('script:not([src])').each((_, el) => {
-      const original = inlineScripts[idx++];
-      if (typeof original === 'string') $(el).html(original);
-    });
-  }
+  });
 
   // Return final HTML.
   return { html: $.html(), urlMap };
@@ -694,6 +741,10 @@ async function phase5Validate(url, context) {
       context: `Visual compare result success=true diffRatio=${visual.diff_ratio} ssim=${visual.ssim}`,
       fallback: 'Visual comparison complete. Layout and structure are closely aligned, with minor styling differences remaining.',
     }));
+    if (Array.isArray(visual.hotspots) && visual.hotspots.length) {
+      const top = visual.hotspots.slice(0, 3).map((h, i) => `#${i + 1} (${h.x},${h.y}) ${h.w}x${h.h}`).join(' | ');
+      agentLogger.simpleLog('OBSERVE', `Diff hotspots: ${top}`);
+    }
   } else {
     agentLogger.error(await narrateStep({ kind: 'OBSERVE', context: 'Visual comparison failed.', fallback: 'Visual comparison failed.' }));
   }
@@ -760,6 +811,7 @@ async function phase6Repair(url, context) {
     .map(([key]) => key);
   const currentHtml = await fs.readFile(htmlPath, 'utf8').catch(() => '');
   const htmlSample = currentHtml.slice(0, 4000);
+  const diffPath = validation?.screenshots?.diffShot || '';
 
   const REPAIR_SCHEMA = {
     type: 'object',
@@ -771,6 +823,7 @@ async function phase6Repair(url, context) {
     required: ['css_patch', 'reasoning'],
   };
 
+  agentLogger.recordLlmCall();
   const res = await chatStructured(
     [{
       role: 'system',
@@ -783,6 +836,7 @@ async function phase6Repair(url, context) {
         `SSIM score: ${ssim} (target > 0.75)\n` +
         `Failed structure checks: ${failedChecks.join(', ') || 'none'}\n` +
         `Custom instructions: ${instructions || 'none'}\n` +
+        `Diff screenshot path: ${diffPath || 'n/a'}\n` +
         `HTML sample (first 4000 chars):\n${htmlSample}\n\n` +
         'Produce a CSS patch that improves visual fidelity and structural issues.',
     }],
@@ -791,26 +845,76 @@ async function phase6Repair(url, context) {
     { temperature: 0.2, timeoutMs: 30000 }
   );
 
-  if (!res?.success || !res.data?.css_patch) {
-    agentLogger.error('Repair LLM call failed', { error: res?.error || 'invalid_repair_payload' });
+  let repairResponse = res;
+  if ((!repairResponse?.success || !repairResponse.data?.css_patch) && /timeout/i.test(String(repairResponse?.error || ''))) {
+    agentLogger.recordLlmCall();
+    repairResponse = await chatStructured(
+      [{
+        role: 'system',
+        content: 'You are a CSS repair agent. Output exactly 2 short CSS rules and brief reasoning.',
+      }, {
+        role: 'user',
+        content:
+          `URL: ${url}\nSSIM score: ${ssim}\nFailed checks: ${failedChecks.join(', ') || 'none'}\n` +
+          `HTML sample (first 1000 chars):\n${currentHtml.slice(0, 1000)}`,
+      }],
+      REPAIR_SCHEMA,
+      DECISION_MODEL,
+      { temperature: 0.2, timeoutMs: 15000 }
+    );
+  }
+
+  if (!repairResponse?.success || !repairResponse.data?.css_patch) {
+    agentLogger.error('Repair LLM call failed', { error: repairResponse?.error || 'invalid_repair_payload' });
     return { success: false, summary: 'LLM repair generation failed' };
   }
 
   let html = currentHtml;
-  const patchTag = `<style id="llm-repair-${Date.now()}">\n${res.data.css_patch}\n</style>`;
+  const patchTag = `<style id="llm-repair-${Date.now()}">\n${repairResponse.data.css_patch}\n</style>`;
   if (html.includes('</head>')) {
     html = html.replace('</head>', `${patchTag}\n</head>`);
   } else {
     html = `${patchTag}\n${html}`;
   }
 
-  if (res.data.html_insertions && html.includes('</body>')) {
-    html = html.replace('</body>', `${res.data.html_insertions}\n</body>`);
+  if (repairResponse.data.html_insertions && html.includes('</body>')) {
+    html = html.replace('</body>', `${repairResponse.data.html_insertions}\n</body>`);
   }
 
   await fs.writeFile(htmlPath, html, 'utf8');
-  agentLogger.repair('LLM repair patch applied', { cssLength: res.data.css_patch.length });
-  return { success: true, summary: `Repair applied: ${res.data.reasoning || 'targeted visual corrections'}` };
+  agentLogger.repair('LLM repair patch applied', { cssLength: repairResponse.data.css_patch.length });
+  return { success: true, summary: `Repair applied: ${repairResponse.data.reasoning || 'targeted visual corrections'}` };
+}
+
+async function resolveCssVariablesCached(stylesheets, varMap) {
+  await fs.ensureDir(path.dirname(CSS_VAR_CACHE));
+  const cache = (await fs.readJson(CSS_VAR_CACHE).catch(() => ({}))) || {};
+  const key = JSON.stringify((stylesheets || []).map((s) => s?.url || '').sort());
+  if (cache[key]) return new Map(Object.entries(cache[key]));
+  const resolved = resolveCssVariables(varMap);
+  cache[key] = Object.fromEntries(resolved.entries());
+  await fs.writeJson(CSS_VAR_CACHE, cache, { spaces: 2 }).catch(() => {});
+  return resolved;
+}
+
+async function writeManifest(context, urlMap) {
+  const downloaded = context.sharedMemory.downloadedAssets || {};
+  const entries = Array.from(urlMap.entries()).map(([originalUrl, localPath]) => ({ originalUrl, localPath }));
+  const manifest = {
+    generatedAt: new Date().toISOString(),
+    outputPath: OUTPUT_INDEX,
+    assetCount: entries.length,
+    assets: entries,
+    downloaded,
+  };
+  await fs.writeJson(MANIFEST_PATH, manifest, { spaces: 2 }).catch(() => {});
+}
+
+async function runInBatches(items, batchSize, worker) {
+  for (let i = 0; i < items.length; i += batchSize) {
+    const batch = items.slice(i, i + batchSize);
+    await Promise.all(batch.map((item) => worker(item)));
+  }
 }
 
 

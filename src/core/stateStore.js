@@ -5,6 +5,7 @@ import { atomicWriteFile } from '../utils/fileSystem.js';
 const LOG_DIR = path.resolve(process.cwd(), 'output', 'logs');
 
 export async function checkpoint(sessionId, phase, data) {
+  await fs.ensureDir(LOG_DIR);
   const statePath = path.join(LOG_DIR, `session_${sessionId}.json`);
   const existing = (await readJsonSafe(statePath)) || {};
   const updated = {
@@ -18,7 +19,6 @@ export async function checkpoint(sessionId, phase, data) {
     },
     lastPhase: phase,
   };
-  await fs.ensureDir(LOG_DIR);
   await atomicWriteFile(statePath, JSON.stringify(updated, null, 2));
 }
 

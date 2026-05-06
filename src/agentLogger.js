@@ -38,10 +38,20 @@ class AgentLogger {
   constructor() {
     this.enabled = true;
     this._progress = null;
+    this._phaseStart = 0;
+    this._llmCalls = 0;
   }
 
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
+  }
+
+  resetSessionUsage() {
+    this._llmCalls = 0;
+  }
+
+  recordLlmCall() {
+    this._llmCalls += 1;
   }
 
   event(kind, message, meta) {
@@ -78,6 +88,50 @@ class AgentLogger {
   output(message, meta) { this.event('OUTPUT', message, meta); }
   error(message, meta) { this.event('ERROR', message, meta); }
   info(message, meta) { this.event('INFO', message, meta); }
+
+  phaseStart(label, icon = '->') {
+    if (!this.enabled) return;
+    // eslint-disable-next-line no-console
+    console.log(`\n${'─'.repeat(56)}\n ${icon}  ${chalk.bold.white(label)}\n${'─'.repeat(56)}`);
+    this._phaseStart = Date.now();
+  }
+
+  phaseEnd(label, metrics = {}) {
+    if (!this.enabled) return;
+    const ms = this._phaseStart ? Date.now() - this._phaseStart : 0;
+    const parts = Object.entries(metrics).map(([k, v]) => `${chalk.gray(k)}:${chalk.cyan(` ${v}`)}`).join('  ');
+    // eslint-disable-next-line no-console
+    console.log(` ${chalk.green('✓')} ${chalk.green(label)} ${chalk.gray(`(${ms}ms)`)} ${parts}`);
+  }
+
+  decisionCard(action, reasoning) {
+    if (!this.enabled) return;
+    // eslint-disable-next-line no-console
+    console.log(`\n  ${chalk.bgHex('#2f9e44').white.bold(' AGENT DECIDED ')} ${chalk.bold(action)}`);
+    // eslint-disable-next-line no-console
+    console.log(`  ${chalk.gray('↳')} ${chalk.white(reasoning || '')}`);
+  }
+
+  summaryCard({ url, ssim, structureScore, outputPath, repairCycles, duration }) {
+    if (!this.enabled) return;
+    const quality = ssim >= 0.85 ? chalk.green('Excellent') : ssim >= 0.75 ? chalk.yellow('Good') : chalk.red('Needs review');
+    const lines = [
+      '╔══════════════════════════════════════════════════╗',
+      `║  ${chalk.bold('Clone Complete')}                                   ║`,
+      '╠══════════════════════════════════════════════════╣',
+      `║  URL: ${String(url || '').slice(0, 40).padEnd(41)}║`,
+      `║  Quality: ${String(quality).padEnd(37)}║`,
+      `║  SSIM: ${String(((ssim || 0) * 100).toFixed(1) + '%').padEnd(40)}║`,
+      `║  Structure: ${String(((structureScore || 0) * 100).toFixed(0) + '%').padEnd(35)}║`,
+      `║  Repairs: ${String(repairCycles || 0).padEnd(38)}║`,
+      `║  Time: ${String(duration || '0') + 's'.padEnd(41)}║`,
+      `║  LLM Calls: ${String(this._llmCalls).padEnd(36)}║`,
+      `║  Output: ${String(outputPath || '').slice(-40).padEnd(39)}║`,
+      '╚══════════════════════════════════════════════════╝',
+    ];
+    // eslint-disable-next-line no-console
+    console.log(lines.join('\n'));
+  }
 
   phase(label) {
     const started = Date.now();

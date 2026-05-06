@@ -46,8 +46,8 @@ export async function retryWithBackoff(fn, options = {}) {
       }
 
       // Calculate delay with jitter
-      const jitterFactor = 0.1 + Math.random() * 0.1; // 10-20% jitter
-      const actualDelay = Math.min(delay * jitterFactor, maxDelayMs);
+      const jitter = 1 + (Math.random() * 0.2 - 0.1); // +/-10% jitter around base delay
+      const actualDelay = Math.min(delay * jitter, maxDelayMs);
 
       if (onRetry) {
         onRetry({

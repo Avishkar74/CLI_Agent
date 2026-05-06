@@ -67,6 +67,17 @@ class BrowserPool {
 
   release(browser) {
     this.inUse.delete(browser);
+    // Prevent page-handle buildup during long sessions.
+    const pages = Array.from(this.pendingPages);
+    for (const page of pages) {
+      try {
+        if (page.browser && page.browser() === browser) {
+          this.pendingPages.delete(page);
+        }
+      } catch {
+        this.pendingPages.delete(page);
+      }
+    }
   }
 
   trackPage(page) {

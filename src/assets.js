@@ -171,30 +171,42 @@ export function rewriteCssUrls(cssText, replacements) {
 
 export function urlToLocalPath(url, subdir = 'assets') {
   try {
-    const parsed = new URL(url);
+    const normalized = normalizeAssetUrl(url);
+    const parsed = new URL(normalized);
     let filename = path.basename(parsed.pathname);
     filename = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
 
     if (!path.extname(filename)) {
       const ext = mime.extension(
-        url.includes('.css') ? 'text/css'
-          : url.includes('.js') ? 'application/javascript'
-          : url.includes('.png') ? 'image/png'
-          : url.includes('.jpg') || url.includes('.jpeg') ? 'image/jpeg'
-          : url.includes('.svg') ? 'image/svg+xml'
-          : url.includes('.woff2') ? 'font/woff2'
-          : url.includes('.woff') ? 'font/woff'
+        normalized.includes('.css') ? 'text/css'
+          : normalized.includes('.js') ? 'application/javascript'
+          : normalized.includes('.png') ? 'image/png'
+          : normalized.includes('.jpg') || normalized.includes('.jpeg') ? 'image/jpeg'
+          : normalized.includes('.svg') ? 'image/svg+xml'
+          : normalized.includes('.woff2') ? 'font/woff2'
+          : normalized.includes('.woff') ? 'font/woff'
           : 'application/octet-stream'
       );
       if (ext) filename += `.${ext}`;
     }
 
-    const hash = crypto.createHash('sha256').update(url).digest('hex').slice(0, 8);
+    const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8);
     filename = `${hash}_${filename}`;
     return path.join('assets', subdir, filename);
   } catch {
-    const hash = crypto.createHash('sha256').update(String(url)).digest('hex').slice(0, 8);
+    const hash = crypto.createHash('sha256').update(normalizeAssetUrl(String(url))).digest('hex').slice(0, 8);
     return path.join('assets', subdir, `file_${hash}`);
+  }
+}
+
+function normalizeAssetUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    u.search = '';
+    u.hash = '';
+    return u.href;
+  } catch {
+    return String(url || '').split('?')[0];
   }
 }
 
