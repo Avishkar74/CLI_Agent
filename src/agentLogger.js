@@ -56,6 +56,13 @@ class AgentLogger {
     logEvent('INFO', `ui_${String(kind).toLowerCase()}`, { message, meta }).catch(() => {});
   }
 
+  simpleLog(kind, message) {
+    if (!this.enabled) return;
+    const style = STYLES[kind] || STYLES.INFO;
+    // eslint-disable-next-line no-console
+    console.log(`${style.tag} ${chalk.gray(String(message || ''))}`);
+  }
+
   think(message, meta) { this.event('THINK', message, meta); }
   plan(message, meta) { this.event('PLAN', message, meta); }
   observe(message, meta) { this.event('OBSERVE', message, meta); }

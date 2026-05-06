@@ -1,4 +1,3 @@
-import { runPipeline } from '../core/orchestrator.js';
 import { withPage } from '../browser/pageController.js';
 import { snapshot, extractTextContent } from '../extractors/domExtractor.js';
 import { extractIframeContent } from '../extractors/iframeExtractor.js';
@@ -17,26 +16,84 @@ import { closeBrowser as closeScreenshotBrowserPool } from '../puppeteer.js';
 import { agentLogger } from '../agentLogger.js';
 import { startStaticServer } from '../localServer.js';
 import { narrateStep } from '../llmNarrator.js';
+import { chatStructured } from '../ollama.js';
 
 const OUTPUT_DIR = path.resolve(process.cwd(), 'output');
 const OUTPUT_INDEX = path.join(OUTPUT_DIR, 'index.html');
 const COMPARE_DIR = path.join(OUTPUT_DIR, 'compare');
+const MAX_ITERATIONS = 10;
+const DECISION_MODEL = process.env.OLLAMA_MODEL || 'qwen2.5:7b';
+const DECISION_SCHEMA = {
+  type: 'object',
+  properties: {
+    next_action: {
+      type: 'string',
+      enum: ['analyze', 'extract', 'download', 'generate', 'validate', 'repair', 'done', 'abort'],
+    },
+    reasoning: { type: 'string' },
+    repair_instructions: { type: 'string' },
+  },
+  required: ['next_action', 'reasoning'],
+};
 
 export async function runClonePipeline(url, session) {
-  const context = { url, sessionId: session.sessionId, sharedMemory: {} };
+  const context = { url, sessionId: session.sessionId, sharedMemory: {}, history: [] };
+  const phaseMap = {
+    analyze: (ctx) => phase1Analyze(url, ctx),
+    extract: (ctx) => phase2Extract(url, ctx),
+    download: (ctx) => phase3Download(url, ctx),
+    generate: (ctx) => phase4Generate(url, ctx),
+    validate: (ctx) => phase5Validate(url, ctx),
+    repair: (ctx) => phase6Repair(url, ctx),
+  };
+
+  let currentAction = 'analyze';
+  let iteration = 0;
   try {
-    return await runPipeline(
-      session,
-      {
-        phase1_analyze: async () => phase1Analyze(url, context),
-        phase2_extract: async () => phase2Extract(url, context),
-        phase3_download: async () => phase3Download(url, context),
-        phase4_generate: async () => phase4Generate(url, context),
-        phase5_validate: async () => phase5Validate(url, context),
-        phase6_repair: async () => phase6Repair(url, context),
-      },
-      context
-    );
+    agentLogger.plan(await narrateStep({
+      kind: 'PLAN',
+      context: `Cloning ${url} — starting agentic pipeline`,
+      fallback: `Starting clone of ${url}`,
+    }));
+
+    while (iteration < MAX_ITERATIONS) {
+      iteration += 1;
+      agentLogger.simpleLog('INFO', `[iter ${iteration}] action=${currentAction}`);
+      if (currentAction === 'done' || currentAction === 'abort') break;
+
+      const runner = phaseMap[currentAction];
+      if (!runner) break;
+
+      const result = await runner(context);
+      context.history.push({ action: currentAction, success: result?.success !== false, summary: result?.summary || '' });
+      context.sharedMemory[`${currentAction}_result`] = result;
+
+      if (currentAction === 'validate') {
+        const ssim = Number(result?.visual?.ssim || 0).toFixed(3);
+        const structureScore = Number(result?.structure?.score || 0).toFixed(3);
+        agentLogger.validate(await narrateStep({
+          kind: 'VALIDATION',
+          context: `Validation complete. SSIM=${ssim}, structure=${structureScore}`,
+          fallback: `Validation: SSIM ${ssim}, structure ${structureScore}`,
+        }));
+      }
+
+      const stateSnapshot = buildStateSnapshot(context);
+      const decision = await decideNextAction(stateSnapshot, session?.model || DECISION_MODEL);
+      agentLogger.decision(`Next: ${decision.next_action} - ${decision.reasoning}`);
+      if (decision.next_action === 'repair' && decision.repair_instructions) {
+        context.sharedMemory.repair_instructions = decision.repair_instructions;
+      }
+      currentAction = decision.next_action;
+    }
+
+    agentLogger.output(await narrateStep({
+      kind: 'OUTPUT',
+      context: `Clone complete at ${OUTPUT_INDEX}`,
+      fallback: `Clone saved to ${OUTPUT_INDEX}`,
+    }));
+
+    return context.sharedMemory;
   } finally {
     // MVP stability: ensure Puppeteer browsers don't keep Node alive after a clone run.
     await Promise.allSettled([
@@ -44,6 +101,60 @@ export async function runClonePipeline(url, session) {
       closeScreenshotBrowserPool(),
     ]);
   }
+}
+
+async function decideNextAction(stateSnapshot, model = DECISION_MODEL) {
+  const messages = [{
+    role: 'system',
+    content:
+      'You are an autonomous website cloning agent. Decide the next action based on state.\n' +
+      'Rules:\n' +
+      '- Start in order: analyze -> extract -> download -> generate -> validate.\n' +
+      '- After validate: if ssim > 0.75 and structure.valid then done.\n' +
+      '- After validate: if ssim <= 0.75 or structure issues then repair with specific repair_instructions.\n' +
+      '- After repair, validate again.\n' +
+      '- If generate failed, retry generate.\n' +
+      '- If repairs exceed 2, finish with done.\n' +
+      '- Use abort only for fatal browser/network errors.\n' +
+      'Output JSON only.',
+  }, {
+    role: 'user',
+    content: `Current pipeline state:\n${stateSnapshot}`,
+  }];
+
+  const res = await chatStructured(messages, DECISION_SCHEMA, model, { temperature: 0.1, timeoutMs: 15000 });
+  if (res?.success && res.data?.next_action) return res.data;
+  return inferNextActionFromHistory(stateSnapshot);
+}
+
+function buildStateSnapshot(context) {
+  const validation = context.sharedMemory.validate_result || context.sharedMemory.validation || null;
+  const repairCount = context.history.filter((h) => h.action === 'repair').length;
+  return JSON.stringify({
+    completed_actions: context.history.map((h) => ({ action: h.action, success: h.success })),
+    repair_count: repairCount,
+    validation: validation ? {
+      ssim: validation.visual?.ssim,
+      structure_valid: validation.structure?.valid,
+      structure_score: validation.structure?.score,
+    } : null,
+    html_valid: context.sharedMemory.generate_result?.success ?? context.sharedMemory.generatedHtmlValidation?.valid ?? false,
+    has_screenshots: Boolean(validation?.screenshots),
+  }, null, 2);
+}
+
+function inferNextActionFromHistory(stateSnapshot) {
+  const state = JSON.parse(stateSnapshot);
+  const done = new Set(state.completed_actions.map((h) => h.action));
+  const sequence = ['analyze', 'extract', 'download', 'generate', 'validate'];
+  for (const step of sequence) {
+    if (!done.has(step)) return { next_action: step, reasoning: 'fallback: next in sequence' };
+  }
+  const ssim = state.validation?.ssim ?? 0;
+  if (ssim < 0.75 && state.repair_count < 2) {
+    return { next_action: 'repair', reasoning: 'fallback: low ssim' };
+  }
+  return { next_action: 'done', reasoning: 'fallback: phases complete' };
 }
 
 async function phase1Analyze(url, context) {
@@ -625,11 +736,81 @@ async function phase5Validate(url, context) {
     screenshots: { originalShot, cloneShot, diffShot },
   };
 
-  return { success, summary: success ? 'Validated visual and structural output' : 'Validation found structural/visual mismatches' };
+  return {
+    success,
+    summary: success ? 'Validated visual and structural output' : 'Validation found structural/visual mismatches',
+    visual,
+    structure,
+    screenshots: { originalShot, cloneShot, diffShot },
+  };
 }
 
-async function phase6Repair() {
-  return { success: true, summary: 'Repair phase wired' };
+async function phase6Repair(url, context) {
+  const instructions = String(context.sharedMemory.repair_instructions || '').trim();
+  const validation = context.sharedMemory.validate_result || context.sharedMemory.validation || {};
+  const htmlPath = context.sharedMemory.generatedHtmlPath;
+  if (!htmlPath || !(await fs.pathExists(htmlPath))) {
+    return { success: false, summary: 'No HTML to repair' };
+  }
+
+  const structureChecks = validation?.structure?.checks || {};
+  const ssim = validation?.visual?.ssim || 0;
+  const failedChecks = Object.entries(structureChecks)
+    .filter(([, value]) => !value)
+    .map(([key]) => key);
+  const currentHtml = await fs.readFile(htmlPath, 'utf8').catch(() => '');
+  const htmlSample = currentHtml.slice(0, 4000);
+
+  const REPAIR_SCHEMA = {
+    type: 'object',
+    properties: {
+      css_patch: { type: 'string' },
+      html_insertions: { type: 'string' },
+      reasoning: { type: 'string' },
+    },
+    required: ['css_patch', 'reasoning'],
+  };
+
+  const res = await chatStructured(
+    [{
+      role: 'system',
+      content:
+        'You are a CSS/HTML repair agent. Output a CSS patch and optional HTML insertions to fix listed issues. Keep patches minimal and targeted.',
+    }, {
+      role: 'user',
+      content:
+        `URL: ${url}\n` +
+        `SSIM score: ${ssim} (target > 0.75)\n` +
+        `Failed structure checks: ${failedChecks.join(', ') || 'none'}\n` +
+        `Custom instructions: ${instructions || 'none'}\n` +
+        `HTML sample (first 4000 chars):\n${htmlSample}\n\n` +
+        'Produce a CSS patch that improves visual fidelity and structural issues.',
+    }],
+    REPAIR_SCHEMA,
+    DECISION_MODEL,
+    { temperature: 0.2, timeoutMs: 30000 }
+  );
+
+  if (!res?.success || !res.data?.css_patch) {
+    agentLogger.error('Repair LLM call failed', { error: res?.error || 'invalid_repair_payload' });
+    return { success: false, summary: 'LLM repair generation failed' };
+  }
+
+  let html = currentHtml;
+  const patchTag = `<style id="llm-repair-${Date.now()}">\n${res.data.css_patch}\n</style>`;
+  if (html.includes('</head>')) {
+    html = html.replace('</head>', `${patchTag}\n</head>`);
+  } else {
+    html = `${patchTag}\n${html}`;
+  }
+
+  if (res.data.html_insertions && html.includes('</body>')) {
+    html = html.replace('</body>', `${res.data.html_insertions}\n</body>`);
+  }
+
+  await fs.writeFile(htmlPath, html, 'utf8');
+  agentLogger.repair('LLM repair patch applied', { cssLength: res.data.css_patch.length });
+  return { success: true, summary: `Repair applied: ${res.data.reasoning || 'targeted visual corrections'}` };
 }
 
 

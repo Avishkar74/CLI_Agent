@@ -15,35 +15,14 @@ export class WebsiteClonerAgent {
 
   async chat(input) {
     const text = String(input || '').trim();
-    const lower = text.toLowerCase();
-
-    const urlMatch = input.match(CLONE_URL_REGEX);
-    if (urlMatch) {
-      return { type: 'clone', url: urlMatch[0] };
-    }
-
-    const normalized = lower;
-    if (normalized.startsWith('clone ')) {
-      const remainder = input.trim().slice(6).trim();
-      const domainMatch = remainder.match(BARE_DOMAIN_REGEX);
-      if (domainMatch) {
-        const raw = domainMatch[0];
-        const url = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`;
-        return { type: 'clone', url };
-      }
-    }
-
-    // LLM-first orchestration for conversational UX.
-    const orchestrated = await this.routeIntentWithLLM(text, lower);
+    if (!text) return { type: 'chat', message: 'What would you like to do?' };
+    const orchestrated = await this.routeIntentWithLLM(text);
     if (orchestrated) return orchestrated;
 
-    return {
-      type: 'chat',
-      message: 'I can help with cloning and visual analysis. Try: clone scaler.com, help, compare screenshots.',
-    };
+    return { type: 'chat', message: 'Try: clone scaler.com, help, or compare screenshots.' };
   }
 
-  async routeIntentWithLLM(text, lower) {
+  async routeIntentWithLLM(text) {
     const schema = {
       type: 'object',
       properties: {
@@ -101,14 +80,6 @@ export class WebsiteClonerAgent {
         return { type: 'chat', message: conversational.content.trim() };
       }
 
-      // Last-resort minimal fallback only if LLM is unavailable.
-      if (/^(hi|hello|hey|yo)\b/.test(lower)) {
-        return {
-          type: 'chat',
-          message:
-            'Hey! I can clone websites, compare screenshots, and guide visual improvements.\n\nTry:\n- clone scaler.com\n- compare screenshots\n- analyze-image ./path/to/image.png\n- help',
-        };
-      }
       return null;
     }
 
