@@ -1,6 +1,6 @@
 // src/core/startup.js
-// Startup validation and error boundary
-// Ensures all critical dependencies are available before main execution
+// Startup validation and health checks.
+// checkOllama() returns { running: boolean, models: string[] } — handled correctly here.
 
 import { checkOllama } from '../models/ollamaClient.js';
 import { BrowserPool } from '../browser/browserPool.js';
@@ -9,288 +9,162 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 
-/**
- * Startup health check configuration
- */
 const HEALTH_CHECK_CONFIG = {
-  ollama: {
-    timeout: 10000,
-    critical: true,
-    description: 'Ollama LLM service',
-  },
-  browser: {
-    timeout: 15000,
-    critical: true,
-    description: 'Puppeteer browser pool',
-  },
+  ollama:  { timeout: 10000, critical: true,  description: 'Ollama LLM service'      },
+  browser: { timeout: 15000, critical: true,  description: 'Puppeteer browser pool'  },
 };
 
-/**
- * Single health check result
- */
 class HealthCheckResult {
   constructor(name, description, critical = true) {
-    this.name = name;
+    this.name        = name;
     this.description = description;
-    this.critical = critical;
-    this.status = 'pending'; // pending, ok, warn, error
-    this.message = '';
-    this.duration = 0;
-    this.error = null;
+    this.critical    = critical;
+    this.status      = 'pending';
+    this.message     = '';
+    this.duration    = 0;
+    this.error       = null;
   }
-
-  setOk(message = '') {
-    this.status = 'ok';
-    this.message = message;
-  }
-
-  setWarn(message) {
-    this.status = 'warn';
-    this.message = message;
-  }
-
-  setError(error, message = '') {
-    this.status = 'error';
-    this.error = error;
-    this.message = message || (error?.message || 'Unknown error');
-  }
+  setOk(msg = '')    { this.status = 'ok';    this.message = msg; }
+  setWarn(msg)       { this.status = 'warn';  this.message = msg; }
+  setError(err, msg) { this.status = 'error'; this.error = err; this.message = msg || err?.message || 'Unknown error'; }
 }
 
-/**
- * Run startup health checks
- * Returns early if critical check fails
- *
- * @returns {Promise<object>} {success: boolean, results: [HealthCheckResult, ...]}
- */
 export async function runStartupHealthChecks() {
-  const results = [];
+  const results   = [];
   const startTime = Date.now();
-
   logger.info('🔍 Running startup health checks...');
 
-  // Check Ollama connectivity
-  const ollamaCheck = new HealthCheckResult(
-    'ollama',
-    HEALTH_CHECK_CONFIG.ollama.description,
-    HEALTH_CHECK_CONFIG.ollama.critical
-  );
+  // ── Ollama ──────────────────────────────────────────────────────────────────
+  const ollamaCheck = new HealthCheckResult('ollama', HEALTH_CHECK_CONFIG.ollama.description, true);
   results.push(ollamaCheck);
 
   try {
-    const checkStart = Date.now();
+    const checkStart   = Date.now();
     const ollamaStatus = await Promise.race([
       checkOllama(),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error('Ollama check timeout')),
-          HEALTH_CHECK_CONFIG.ollama.timeout
-        )
-      ),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Ollama check timeout')), HEALTH_CHECK_CONFIG.ollama.timeout)),
     ]);
-
     ollamaCheck.duration = Date.now() - checkStart;
 
-    if (ollamaStatus) {
-      ollamaCheck.setOk(`Connected. Model: ${ollamaStatus.model || 'unknown'}`);
+    // checkOllama() returns { running: boolean, models: string[] }
+    if (ollamaStatus?.running) {
+      const modelList = (ollamaStatus.models || []).slice(0, 3).join(', ') || 'none loaded';
+      ollamaCheck.setOk(`Connected. Available models: ${modelList}`);
       logger.info(`✓ Ollama OK: ${ollamaCheck.message}`);
     } else {
-      ollamaCheck.setError(new Error('Ollama status check returned false'), 'Not connected');
+      ollamaCheck.setError(
+        new Error('Not running'),
+        'Ollama is not running. Start it with: ollama serve'
+      );
       logger.warn(`✗ Ollama: ${ollamaCheck.message}`);
     }
   } catch (error) {
     ollamaCheck.duration = Date.now() - startTime;
-    ollamaCheck.setError(error);
+    ollamaCheck.setError(error, `Ollama unreachable: ${error.message}`);
     logger.error(`✗ Ollama health check failed: ${error.message}`);
-
     if (ollamaCheck.critical) {
-      logger.error('🛑 CRITICAL: Ollama is required but not available');
-      return {
-        success: false,
-        results,
-        error: 'Ollama service unavailable',
-      };
+      return { success: false, results, error: 'Ollama service unavailable' };
     }
   }
 
-  // Check Browser Pool
-  const browserCheck = new HealthCheckResult(
-    'browser',
-    HEALTH_CHECK_CONFIG.browser.description,
-    HEALTH_CHECK_CONFIG.browser.critical
-  );
+  // ── Browser Pool ────────────────────────────────────────────────────────────
+  const browserCheck = new HealthCheckResult('browser', HEALTH_CHECK_CONFIG.browser.description, true);
   results.push(browserCheck);
 
   try {
     const checkStart = Date.now();
-
-    // Try to acquire and immediately release a browser
-    const testBrowser = new BrowserPool({
+    const testPool   = new BrowserPool({
       max: 1,
-      launch: {
-        headless: 'new',
-        args: ['--no-sandbox', '--disable-dev-shm-usage'],
-      },
+      launch: { headless: 'new', args: ['--no-sandbox', '--disable-dev-shm-usage'] },
     });
-
     const browser = await Promise.race([
-      testBrowser.acquire(),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error('Browser acquisition timeout')),
-          HEALTH_CHECK_CONFIG.browser.timeout
-        )
-      ),
+      testPool.acquire(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Browser acquisition timeout')), HEALTH_CHECK_CONFIG.browser.timeout)),
     ]);
-
-    await testBrowser.release(browser);
+    await testPool.release(browser);
+    // Clean up the test pool entirely so it doesn't hold a process open.
+    await testPool.closeAll().catch(() => {});
     browserCheck.duration = Date.now() - checkStart;
-    browserCheck.setOk('Browser pool operational');
-    logger.info(`✓ Browser pool OK`);
+    browserCheck.setOk(`Browser pool operational (${browserCheck.duration}ms)`);
+    logger.info(`✓ Browser pool OK (${browserCheck.duration}ms)`);
   } catch (error) {
     browserCheck.duration = Date.now() - startTime;
-    browserCheck.setError(error);
+    browserCheck.setError(error, `Browser launch failed: ${error.message}`);
     logger.error(`✗ Browser pool health check failed: ${error.message}`);
-
     if (browserCheck.critical) {
-      logger.error('🛑 CRITICAL: Browser pool is required but failed to initialize');
-      return {
-        success: false,
-        results,
-        error: 'Browser pool initialization failed',
-      };
+      return { success: false, results, error: 'Browser pool initialization failed' };
     }
   }
 
-  // Summarize results
-  const allOk = results.every((r) => r.status === 'ok');
-  const anyError = results.some((r) => r.status === 'error');
   const anyCriticalError = results.some((r) => r.critical && r.status === 'error');
+  const anyError         = results.some((r) => r.status === 'error');
+  const allOk            = results.every((r) => r.status === 'ok');
 
   if (anyCriticalError) {
-    logger.error('🛑 CRITICAL STARTUP FAILURE');
-    return {
-      success: false,
-      results,
-      error: 'Critical health checks failed',
-    };
+    return { success: false, results, error: 'Critical health checks failed' };
   }
-
   if (anyError) {
-    logger.warn('⚠️ Some health checks failed, but continuing with degraded mode');
-    return {
-      success: true,
-      degraded: true,
-      results,
-    };
+    logger.warn('⚠️ Some health checks failed, continuing in degraded mode');
+    return { success: true, degraded: true, results };
   }
-
   if (allOk) {
     logger.info(`✅ All health checks passed in ${Date.now() - startTime}ms`);
-    return {
-      success: true,
-      degraded: false,
-      results,
-    };
+    return { success: true, degraded: false, results };
   }
-
-  return {
-    success: true,
-    degraded: true,
-    results,
-  };
+  return { success: true, degraded: true, results };
 }
 
-/**
- * Format health check results for logging/display
- *
- * @param {object} results - Health check results object
- * @returns {string} Formatted status report
- */
 export function formatHealthCheckReport(results) {
-  if (!results.results) return 'Invalid health check results';
-
-  let report = 'STARTUP HEALTH CHECK REPORT\n';
-  report += '============================\n\n';
-
+  if (!results?.results) return 'Invalid health check results';
+  let report = 'STARTUP HEALTH CHECK REPORT\n============================\n\n';
   for (const check of results.results) {
     const icon = check.status === 'ok' ? '✓' : check.status === 'warn' ? '⚠' : '✗';
     report += `${icon} ${check.name.toUpperCase()}\n`;
     report += `  Description: ${check.description}\n`;
-    report += `  Status: ${check.status}\n`;
-    report += `  Message: ${check.message}\n`;
-    report += `  Duration: ${check.duration}ms\n`;
-
-    if (check.error) {
-      report += `  Error: ${check.error.message}\n`;
-    }
-
+    report += `  Status:      ${check.status}\n`;
+    report += `  Message:     ${check.message}\n`;
+    report += `  Duration:    ${check.duration}ms\n`;
+    if (check.error) report += `  Error: ${check.error.message}\n`;
     report += '\n';
   }
-
   report += `\nOverall: ${results.success ? '✅ SUCCESS' : '❌ FAILED'}\n`;
-  if (results.degraded) {
-    report += 'Mode: ⚠️ DEGRADED\n';
-  }
-
+  if (results.degraded) report += 'Mode: ⚠️ DEGRADED\n';
   return report;
 }
 
-/**
- * Validate environment variables required for operation
- *
- * @returns {object} {valid: boolean, missing: string[], errors: string[]}
- */
 export function validateEnvironment() {
-  const required = [];
-  const optional = [];
+  const errors  = [];
   const missing = [];
-  const errors = [];
 
-  // Check required environment
-  const nodeVersion = process.version;
+  const nodeVersion  = process.version;
   const majorVersion = parseInt(nodeVersion.split('.')[0].substring(1));
   if (majorVersion < 18) {
-    errors.push(`Node.js 18+ required, but found ${nodeVersion}`);
+    errors.push(`Node.js 18+ required, found ${nodeVersion}`);
   }
 
-  // Check working directory is writable (use OS temp dir, cross-platform)
   try {
-    const testFile = path.join(os.tmpdir(), `test_write_${Date.now()}_${Math.random().toString(36).substring(7)}`);
+    const testFile = path.join(os.tmpdir(), `test_write_${Date.now()}`);
     fs.writeFileSync(testFile, 'test');
     fs.unlinkSync(testFile);
   } catch (e) {
-    errors.push(`Temp directory is not writable: ${e.message}`);
+    errors.push(`Temp directory not writable: ${e.message}`);
   }
 
-  return {
-    valid: errors.length === 0 && missing.length === 0,
-    missing,
-    errors,
-  };
+  return { valid: errors.length === 0 && missing.length === 0, missing, errors };
 }
 
-/**
- * Full startup initialization
- * Call this once at application startup
- *
- * @returns {Promise<object>} {success: boolean, ready: boolean}
- */
 export async function initializeApplication() {
   logger.info('🚀 Initializing CodingAgent application...\n');
 
-  // 1. Validate environment
   logger.info('1️⃣  Validating environment...');
   const envCheck = validateEnvironment();
   if (!envCheck.valid) {
     logger.error('❌ Environment validation failed:');
-    for (const error of envCheck.errors) {
-      logger.error(`  - ${error}`);
-    }
+    for (const err of envCheck.errors) logger.error(`  - ${err}`);
     return { success: false, ready: false, error: 'Environment validation failed' };
   }
   logger.info('✓ Environment valid\n');
 
-  // 2. Run health checks
   logger.info('2️⃣  Running health checks...');
   const healthCheck = await runStartupHealthChecks();
   if (!healthCheck.success) {
@@ -299,26 +173,20 @@ export async function initializeApplication() {
     return { success: false, ready: false, error: 'Health checks failed' };
   }
   if (healthCheck.degraded) {
-    logger.warn('\n⚠️ Operating in degraded mode - some services unavailable');
+    logger.warn('\n⚠️ Operating in degraded mode');
   } else {
     logger.info('\n✅ All systems operational');
   }
 
-  // 3. Display welcome message
   logger.info('\n' + '='.repeat(50));
   logger.info('🎯 CodingAgent Ready');
   logger.info('='.repeat(50));
   logger.info('Commands:');
   logger.info('  clone <url>   - Clone and rebuild a website');
   logger.info('  improve <url> - Improve an existing clone');
-  logger.info('  chat          - Interactive chat mode');
   logger.info('  exit          - Exit application\n');
 
-  return {
-    success: true,
-    ready: true,
-    degraded: healthCheck.degraded,
-  };
+  return { success: true, ready: true, degraded: healthCheck.degraded };
 }
 
 export default {
